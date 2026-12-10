@@ -64,11 +64,11 @@ inline bool set_nbio(int sock) {
     int flags = fcntl(sock, F_GETFL, 0);
 
     if (flags == -1) {
-        LogStringf("fcntl(F_GETFL) failed: %d\n", LogL::ERR, errno);
+        fprintf(stderr, "fcntl(F_GETFL) failed: %d\n", errno);
         return false;
     }
     if (fcntl(sock, F_SETFL, flags | O_NONBLOCK) == -1) {
-        LogStringf("fcntl(F_SETFL) failed: %d\n", LogL::ERR, errno);
+        fprintf(stderr, "fcntl(F_SETFL) failed: %d\n", errno);
         return false;
     }
 
@@ -107,7 +107,7 @@ namespace NET {
 
         private:
             SOCKET sockfd;
-            struct sockaddr_storage *addr;
+            struct sockaddr_storage addr{};
 
         public:
             // The domain is the name of the host or the loopback address which will be resolved later
@@ -180,7 +180,7 @@ namespace NET {
                     exit(1);
                 }
                 this->sockfd = sock;
-                this->addr = (struct sockaddr_storage*) serv->ai_addr;
+                std::memcpy(&this->addr, serv->ai_addr, serv->ai_addrlen);
                 
                 FreeAddrInfo(servinfo);
             }
@@ -188,7 +188,7 @@ namespace NET {
             ~Sock() {}
             // getter functions
             // typecast to the desired/expected address conection type
-            struct sockaddr_storage* get_address() {return this->addr;}
+            struct sockaddr_storage* get_address() {return &this->addr;}
             SOCKET get_sock() {return this->sockfd;}
     };
 }

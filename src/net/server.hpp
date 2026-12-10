@@ -4,8 +4,6 @@
 #include "../core/logging.hpp"
 
 #include <string>
-#include <winsock2.h>
-#include <ws2tcpip.h>
 
 
 class Server : public NET::Sock {
