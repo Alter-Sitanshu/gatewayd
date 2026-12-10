@@ -119,6 +119,7 @@ struct UpstreamCfg : BaseCfg {
 struct LocationCfg : BaseCfg {
     std::string prefix;
     std::string upstream;   // name, resolved in the link step
+    bool standalone = false;
     // std::optional<RateLimitCfg> rate_limit;
     std::chrono::milliseconds proxy_timeout{30000};
 };

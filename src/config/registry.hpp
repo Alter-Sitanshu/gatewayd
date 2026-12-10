@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -60,8 +59,8 @@ const DirReg DIR_REGISTRY {
 
             std::size_t n;
             const unsigned long workers = std::stoul(value, &n);
-            if (n != value.size() || workers == 0 || workers > std::numeric_limits<std::uint8_t>::max()) {
-                throw std::out_of_range("workers must be between 1 and 255");
+            if (n != value.size() || workers == 0 || workers > 10) {
+                throw std::out_of_range("workers must be between 1 and 10");
             }
             config.workers = static_cast<uint8_t>(workers);
         }}},
@@ -147,20 +146,32 @@ const DirReg DIR_REGISTRY {
                     // j <= addr.size(), if j == addr.size(), substr overflows and upstream is empty
                     // after probing, i is at addr.size() or the next '/' character
                     // the length of the upstream name is i - j
-                    size_t j = i + 2;
-                    i = j;
-                    while (i < addr.size() && addr.at(j) != '/') {
-                        i++;
+                    size_t open = addr.find('[', i + 2);
+                    if (open != std::string::npos) { 
+                        size_t close = addr.find(']', open + 1);
+                        if (close == std::string::npos)
+                            throw std::invalid_argument("upstream configuration not valid. unclosed bracket");
+
+                        std::string upstream = addr.substr(open + 1, close - open - 1);
+                        config.upstream = std::move(upstream);
+                        return;
+                    } else {
+                        // there is no opening bracket here !
+                        size_t close = addr.find(']');
+                        if (close != std::string::npos)
+                            throw std::invalid_argument("upstream configuration not valid. close before open");
+
+                        // this is a standalone proxy server address location mentioned
+                        config.standalone = true;
+                        std::string upstream = addr.substr(i + 2);
+                        config.upstream = std::move(upstream);
+                        return;
                     }
-                    if (j == addr.size() || j == i) 
-                        throw std::invalid_argument("empty upstream name not allowed");
-                    
-                    std::string upstream = addr.substr(j, i - j);
-                    config.upstream = std::move(upstream);
-                    break;
                 }
                 i++;
             }
+
+            throw std::invalid_argument("invalid proxy_pass mentioned");
 
         }}},
         // TODO: Implement rate limiting for the endpoints
