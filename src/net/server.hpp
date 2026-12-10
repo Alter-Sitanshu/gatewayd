@@ -1,9 +1,14 @@
+#pragma once
+
 #include "sock.hpp"
 #include "../core/logging.hpp"
 
 #include <string>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 
-class Server : NET::Sock {
+
+class Server : public NET::Sock {
     public:
         unsigned int backlog;
         std::string str_addr;
@@ -30,7 +35,7 @@ class Server : NET::Sock {
             unsigned int _backlog,
             const std::string& addr = "localhost", 
             const std::string& port = "8000",
-            NET::SCK_CFG cfg = NET::SCK_CFG{}
+            const NET::SCK_CFG& cfg = NET::SCK_CFG{}
         ) : NET::Sock(
                 addr, 
                 cfg.service, 
@@ -52,6 +57,9 @@ class Server : NET::Sock {
                 LogStringf("Listening: %s", LogL::CRITICAL, WSAGetLastError());
                 exit(1);
             }
+
+            set_nbio(this->get_sock());
+            
             this->listening = true;
             char ipstr[INET6_ADDRSTRLEN];
             struct sockaddr_storage* ip = this->get_address();
@@ -64,8 +72,8 @@ class Server : NET::Sock {
         void ListenAndServe() {
             this->Listen();
             // Accept
-            struct sockaddr_storage clientinfo;
-            int size = sizeof(struct sockaddr_storage);
+            struct sockaddr_storage clientinfo{};
+            socklen_t size = sizeof(struct sockaddr_storage);
             
             char ipstr[INET6_ADDRSTRLEN]; 
             SOCKET client;
@@ -75,8 +83,21 @@ class Server : NET::Sock {
                     perror("accept");
                     continue;
                 }
+
+                #ifdef DEBUG_APP
+                struct sockaddr_storage name{};
+                socklen_t name_t = sizeof(struct sockaddr);
+                if (getsockname(client, (struct sockaddr* )&name, &name_t) != SOCKET_ERROR) {
+                    InetNtop(name.ss_family, this->extract_addr((struct sockaddr*)&name), ipstr, INET6_ADDRSTRLEN);
+                    LogStringf("Local Address: %s", LogL::DEBUG, ipstr);
+                } else {
+                    LogStringf("WSAError: %d", LogL::ERR, WSAGetLastError());
+                }
+
                 InetNtop(clientinfo.ss_family, this->extract_addr((struct sockaddr*)&clientinfo), ipstr, INET6_ADDRSTRLEN);
                 LogStringf("Got connection from: %s",LogL::INFO,  ipstr);
+                #endif
+
                 closesocket(client);
             } 
         }

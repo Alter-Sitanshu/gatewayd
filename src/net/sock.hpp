@@ -1,14 +1,18 @@
+#pragma once
+
+#include <stdexcept>
 #ifndef SOCK_HPP
 #define SOCK_HPP
 
 // Defined macro for the Windows socket library installation
-#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+
+#pragma comment(lib, "Ws2_32.lib")
 
 #else
 #include <sys/socket.h>
@@ -23,7 +27,7 @@
 #define FreeAddrInfo freeaddrinfo
 #define closesocket close
 #define InetNtop inet_ntop
-#define SOCKET_ERROR SO_ERROR
+#define SOCKET_ERROR -1
 
 #define WSAGetLastError() errno
 
@@ -32,8 +36,52 @@ typedef unsigned long u_long;
 
 #include <string>
 #include <cstring>
+#define WILDCARD "0.0.0.0"
+
+#ifdef _WIN32
+inline bool set_nbio(SOCKET sock) {
+    u_long mode = 1;
+
+    if (ioctlsocket(sock, FIONBIO, &mode) == SOCKET_ERROR) {
+        const int err = WSAGetLastError();
+        fprintf(
+            stderr,
+            "ioctlsocket failed with error: %d\n",
+            err
+        );
+
+        return false;
+    }
+
+    return true;
+}
+
+#elif defined(__linux__)
+
+#include <fcntl.h>
+
+inline bool set_nbio(int sock) {
+    int flags = fcntl(sock, F_GETFL, 0);
+
+    if (flags == -1) {
+        LogStringf("fcntl(F_GETFL) failed: %d\n", LogL::ERR, errno);
+        return false;
+    }
+    if (fcntl(sock, F_SETFL, flags | O_NONBLOCK) == -1) {
+        LogStringf("fcntl(F_SETFL) failed: %d\n", LogL::ERR, errno);
+        return false;
+    }
+
+    return true;
+}
+
+#endif
+
+
+
 
 namespace NET {
+
 
     struct SCK_CFG {
         int service;
@@ -68,10 +116,17 @@ namespace NET {
             // intrface  is supposed to represent the network interface the socket should bind to.
             // This socket should only accept connections that arrive on this particular IP address (which belongs to one network interface)
             // ex: INADDR_ANY : Socket will accept connections to any of the machine’s IPs
-            Sock(const std::string& domain, int service, int protocol, const std::string& port, u_long) {
+            Sock(
+                const std::string& domain,
+                int service,
+                int protocol,
+                const std::string& port = "80",
+                u_long intrface = INADDR_ANY,
+                bool serve = true
+            ) {
                 
                 struct addrinfo hints, *servinfo;
-                memset(&hints, 0, sizeof(struct addrinfo));
+                memset(&hints, 0, sizeof(hints));
 
                 hints.ai_family = protocol;
                 hints.ai_flags = AI_PASSIVE;
@@ -80,7 +135,7 @@ namespace NET {
                 int yes = 1;
                 if (GetAddrInfo(domain.c_str(), port.c_str(), &hints, &servinfo) != 0) {
                     perror("Hostname resolution");
-                    gai_strerror(errno);
+                    gai_strerror(WSAGetLastError());
                     exit(1);
                 }
 
@@ -100,18 +155,24 @@ namespace NET {
                         continue;
                     }
 
-                    if (bind(sock, serv->ai_addr, serv->ai_addrlen) == -1) {
+                    if (serve && bind(sock, serv->ai_addr, serv->ai_addrlen) == SOCKET_ERROR) {
                         perror("bind");
                         closesocket(sock);
                         continue;
                     }
+                    if (!serve && connect(sock, serv->ai_addr, serv->ai_addrlen) == SOCKET_ERROR) {
+                        perror("connect");
+                        closesocket(sock);
+                        continue;
+                    }
+
 
                     break;
 
                 }
                 if (serv == NULL) {
-                    perror("server start failed | reached NULL addr");
-                    exit(1);
+                    perror("reached NULL addr");
+                    throw std::runtime_error("could not connect/bind to resolved address");
                 }
                 
                 if (sock == INVALID_SOCKET) {
@@ -124,13 +185,11 @@ namespace NET {
                 FreeAddrInfo(servinfo);
             }
 
-            ~Sock() {
-                closesocket(this->sockfd);
-            }
+            ~Sock() {}
             // getter functions
             // typecast to the desired/expected address conection type
             struct sockaddr_storage* get_address() {return this->addr;}
-            int get_sock() {return this->sockfd;}
+            SOCKET get_sock() {return this->sockfd;}
     };
 }
 
