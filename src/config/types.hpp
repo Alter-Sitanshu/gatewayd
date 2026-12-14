@@ -65,6 +65,10 @@ struct BackendCfg : BaseCfg {
     uint32_t max_fails = 3;
     std::chrono::seconds fail_timeout{10};
 
+    // consumed by the scheduler in runtime
+    mutable int currWeight{};       // wasted if round robin is not selected . Not much i think
+    mutable uint64_t activeConns{}; // used by all schedulers
+
     BackendCfg (const std::string& _host = "0.0.0.0", uint16_t _port = 80) 
     : host(std::move(_host)), port(_port) {}; 
 

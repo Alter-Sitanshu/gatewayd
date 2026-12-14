@@ -4,6 +4,7 @@
 #include "registry.hpp"
 #include "types.hpp"
 
+#include <cassert>
 #include <cstddef>
 #include <functional>
 #include <stdexcept>
@@ -85,6 +86,10 @@ void ConfigBuild(Config& cfg, const std::string& fPath) {
     };
 
     walk(syntax_t.root);
+    // assert that if any upstream context is mentioned in the config it has atleast one backend definition
+    for (auto& x : cfg.upstreams) {
+        assert (x.second.backends.size() > 0 || "empty upstream. atleast one backend definition is needed");
+    }
     LogString("Configuration building successful", LogL::INFO);
 
 }
