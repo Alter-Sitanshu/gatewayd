@@ -15,17 +15,17 @@ class Client : public NET::Sock {
             const std::string& cl_addr,
             const std::string& port,
             const NET::SCK_CFG& cfg = NET::SCK_CFG{}
-        ) : addr(cl_addr), 
-            port(port),
-            config(cfg),  
-            NET::Sock(
+        ) : NET::Sock (
                 cl_addr, 
                 cfg.service,
                 cfg.protocol,
                 port, 
                 cfg.intrface,
                 false               // Tell the constructor to treat this as a client connection
-            ) 
+            ), 
+            addr(cl_addr), 
+            port(port),
+            config(cfg)  
         {
             LogStringf("connected to client: %s at %s", LogL::DEBUG, addr.c_str(), port.c_str());
             set_nbio(this->get_sock());

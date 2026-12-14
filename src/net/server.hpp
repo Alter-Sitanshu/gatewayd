@@ -4,6 +4,7 @@
 #include "../core/logging.hpp"
 
 #include <string>
+#include <winsock2.h>
 
 
 class Server : public NET::Sock {
@@ -20,6 +21,60 @@ class Server : public NET::Sock {
                 return &((struct sockaddr_in*)addr)->sin_addr;
             }
             return &((struct sockaddr_in6*)addr)->sin6_addr;
+        }
+
+        void handle_client(SOCKET client) {
+            static const std::string response =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/plain\r\n"
+                "Content-Length: 12\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                "Hello World!";
+
+            // 1. Read the HTTP request so no unread bytes remain in the recv buffer
+            char buf[4096];
+            std::string req;
+            while (req.find("\r\n\r\n") == std::string::npos) {
+                int n = recv(client, buf, sizeof(buf), 0);
+                if (n <= 0) {
+                    closesocket(client);
+                    return;
+                }
+                req.append(buf, static_cast<size_t>(n));
+                if (req.size() > 65536) {
+                    break;
+                }
+            }
+
+            // 2. Send the HTTP response
+            size_t offset = 0;
+            while (offset < response.size()) {
+                int n = send(
+                    client,
+                    response.data() + offset,
+                    static_cast<int>(response.size() - offset),
+                    0
+                );
+                if (n == SOCKET_ERROR || n == 0) {
+                    closesocket(client);
+                    return;
+                }
+                offset += static_cast<size_t>(n);
+            }
+
+            // 3. Gracefully half-close the sending direction (sends FIN)
+        #ifdef _WIN32
+            shutdown(client, SD_SEND);
+        #else
+            shutdown(client, SHUT_WR);
+        #endif
+
+            // 4. Drain until the gateway closes its side (prevents TCP RST)
+            while (recv(client, buf, sizeof(buf), 0) > 0) {}
+
+            // 5. Safe to close without resetting the connection or leaking handles
+            closesocket(client);
         }
 
     public:
@@ -47,7 +102,7 @@ class Server : public NET::Sock {
             cfg(std::move(cfg))
         {}
 
-        void Listen() {
+        void Listen(bool nonblocking = true) {
             if (this->listening) {
                 return;
             }
@@ -56,7 +111,9 @@ class Server : public NET::Sock {
                 exit(1);
             }
 
-            set_nbio(this->get_sock());
+            if (nonblocking) {
+                set_nbio(this->get_sock());
+            }
             
             this->listening = true;
             char ipstr[INET6_ADDRSTRLEN];
@@ -68,35 +125,27 @@ class Server : public NET::Sock {
         }
 
         void ListenAndServe() {
-            this->Listen();
+            this->Listen(false);
             // Accept
             struct sockaddr_storage clientinfo{};
             socklen_t size = sizeof(struct sockaddr_storage);
             
             char ipstr[INET6_ADDRSTRLEN]; 
             SOCKET client;
-            while(true) {
-                client = accept(this->get_sock(), (struct sockaddr *)&clientinfo, &size);
+           
+            while (true) {
+
+                SOCKET client = accept(
+                    this->get_sock(),
+                    reinterpret_cast<struct sockaddr*>(&clientinfo),
+                    &size
+                );
+
                 if (client == INVALID_SOCKET) {
-                    perror("accept");
                     continue;
                 }
 
-                #ifdef DEBUG_APP
-                struct sockaddr_storage name{};
-                socklen_t name_t = sizeof(struct sockaddr);
-                if (getsockname(client, (struct sockaddr* )&name, &name_t) != SOCKET_ERROR) {
-                    InetNtop(name.ss_family, this->extract_addr((struct sockaddr*)&name), ipstr, INET6_ADDRSTRLEN);
-                    LogStringf("Local Address: %s", LogL::DEBUG, ipstr);
-                } else {
-                    LogStringf("WSAError: %d", LogL::ERR, WSAGetLastError());
-                }
-
-                InetNtop(clientinfo.ss_family, this->extract_addr((struct sockaddr*)&clientinfo), ipstr, INET6_ADDRSTRLEN);
-                LogStringf("Got connection from: %s",LogL::INFO,  ipstr);
-                #endif
-
-                closesocket(client);
-            } 
+               handle_client(client);
+            }
         }
 };

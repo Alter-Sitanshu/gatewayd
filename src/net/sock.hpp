@@ -190,6 +190,17 @@ namespace NET {
             // typecast to the desired/expected address conection type
             struct sockaddr_storage* get_address() {return &this->addr;}
             SOCKET get_sock() {return this->sockfd;}
+            void setoption(int lvl, int opt, void* const val, socklen_t optlen) {
+            #ifdef _WIN32
+                if (setsockopt(this->sockfd, lvl, opt, reinterpret_cast<char *>(val), optlen) == -1) {
+                    perror("setsockopt | SNDTIMEO");
+                }
+            #elif defined(__linux__)
+                if (setsockopt(this->sockfd, lvl, opt, val, optlen) == -1) {
+                    perror("setsockopt | SNDTIMEO");
+                }
+            #endif
+            }
     };
 }
 
