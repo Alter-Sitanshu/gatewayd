@@ -33,7 +33,7 @@ namespace RUNTIME {
 
 #define PAGE (1 << 12)
 #define MAX_HEADS 20
-#define QUEUELEN 10
+#define QUEUELEN SOMAXCONN
 
 
 inline std::string find_header(const phr_header* headers, size_t count, const std::string& name) {
@@ -87,7 +87,9 @@ class Runtime {
 
         struct Connection {
             SOCKET client = INVALID_SOCKET;
+            struct sockaddr_storage clientAddr;
             SOCKET upstream = INVALID_SOCKET;
+            std::unique_ptr<BackendCfg> backend;
             std::string listen_address;
             uint16_t listen_port = 0;
             std::string request_buffer;
@@ -110,6 +112,11 @@ class Runtime {
         static void closeConnection(Connection& connection) {
             closeSocket(connection.client);
             closeSocket(connection.upstream);
+            connection.connected = false;
+            if (connection.backend) {
+                connection.backend->activeConns--;
+                connection.backend.reset();
+            }
         }
 
 
@@ -165,6 +172,8 @@ class Runtime {
                 );
                 connection.upstream = upstream.get_sock();
                 connection.connected = true;
+                backend.activeConns++;
+                connection.backend = std::make_unique<BackendCfg>(backend);
                 return true;
 
             } catch(const std::exception& e) {
@@ -240,10 +249,12 @@ class Runtime {
 
             // choose the upstream of the selected server's matched location block context
             BackendCfg backend{};
+            std::vector<const BackendCfg*> candidates;
             if (selectedLocation->standalone) {
                 getStandaloneBackend(selectedLocation->upstream, backend);
+                candidates.push_back(&backend);
             } else {
-                const auto upstreamIt = config.upstreams.find(selectedLocation->upstream);
+                auto upstreamIt = config.upstreams.find(selectedLocation->upstream);
                 if (upstreamIt == config.upstreams.end() || upstreamIt->second.backends.empty()) {
                     LogStringf(
                         "configured upstream is missing or has no backends: %s",
@@ -252,17 +263,29 @@ class Runtime {
                     );
                     return false;
                 }
-                backend = Scheduler::SelectNext(
-                    upstreamIt->second.backends, 
-                    upstreamIt->second.algo
+                const BackendCfg& selectedBackend = Scheduler::PickMe(
+                    upstreamIt->second.backends,
+                    upstreamIt->second.algo,
+                    connection.clientAddr
                 );
+                candidates.push_back(&selectedBackend);
+                for (const BackendCfg& fallback : upstreamIt->second.backends) {
+                    if (&fallback != &selectedBackend) {
+                        candidates.push_back(&fallback);
+                    }
+                }
             }
 
             // swap the headers and (if any) the contents of received from the peer (client)
             connection.to_upstream.swap(connection.request_buffer);
             // after this, the to_upstream buffer will be used to receive the peer's input bytes
             connection.route_selected = true;
-            return beginUpstreamConnect(connection, backend);
+            for (const BackendCfg* candidate : candidates) {
+                if (beginUpstreamConnect(connection, *candidate)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         static bool sendPending(SOCKET fd, std::string& pending) {
@@ -459,6 +482,7 @@ class Runtime {
 
                 Connection connection;
                 connection.client = client;
+                std::memcpy(&connection.clientAddr, &clientAddress, clientAddressLength);
                 connection.listen_address = listener.address;
                 connection.listen_port = listener.port;
                 connections.push_back(std::move(connection));
@@ -610,6 +634,10 @@ class Runtime {
                 // handle the interrupts from either the peer or the upstream of a connection
                 for (size_t i{}; i < connections.size(); ++i) {
                     Connection& connection = connections[i];
+                    // Now that i think, this is some what not IDEAL as this mutates the map
+                    // But the default value is 0, so it is fine ? - 11 Dec 2026
+                    // Yes, only if both the connection's sockets have no revent
+                    // the call stack is being wasted, but other than that we always need to call it - 12 Dec 2026 
                     const short clientEvents = events[connection.client];
                     const short upstreamEvents = connection.upstream == INVALID_SOCKET
                         ? 0                             /* There is no upstream of this connection */
