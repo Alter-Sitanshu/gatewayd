@@ -1,0 +1,76 @@
+{
+    "note": "all time intervals are in milliseconds",
+    "environment": {
+        "upstream_servers": "FastAPI",
+        "host": "localhost"
+    },
+    "upstream": {
+        "duration": 60081,
+        "completed_requests": 50483,
+        "req/s": 840.22,
+        "latency": {
+            "mean": 118.87,
+            "p50": 118.19,
+            "p90": 128.60,
+            "p95": 137.30,
+            "p99": 149.44,
+            "max": 200.20
+        },
+        "ttfb": {
+            "mean": 103.29,
+            "p50": 102.01,
+            "p90": 110.86,
+            "p95": 119.86,
+            "p99": 131.81,
+            "max": 181.09
+        }
+    },
+    "gatewayd": {
+        "scenario_1": {
+            "no_of_upstreams": 1,
+            "duration": 60081,
+            "completed_requests": 47289,
+            "req/s": 787.08,
+            "latency": {
+                "mean": 126.88,
+                "p50": 125.25,
+                "p90": 140.10,
+                "p95": 146.48,
+                "p99": 161.55,
+                "max": 576.35
+            },
+            "ttfb": {
+                "mean": 110.56,
+                "p50": 108.79,
+                "p90": 121.08,
+                "p95": 127.48,
+                "p99": 142.32,
+                "max": 558.46
+            }
+        },
+        "scenario_2": {
+            "no_of_upstreams": 3,
+            "duration": 60032,
+            "completed_requests": 101568,
+            "req/s": 1690.81,
+            "latency": {
+                "mean": 58.39,
+                "p50": 57.82,
+                "p90": 62.65,
+                "p95": 64.38,
+                "p99": 69.45,
+                "max": 193.84
+            },
+            "ttfb": {
+                "mean": 58.35,
+                "p50": 57.79,
+                "p90": 62.62,
+                "p95": 64.35,
+                "p99": 69.40,
+                "max": 193.79
+            }
+        }
+    },
+
+    "remarks": "There is minimal latency overhead through my gatewayd, but maybe my laptop and the fastapi server became my bottleneck"
+}
