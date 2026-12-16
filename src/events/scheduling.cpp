@@ -54,6 +54,7 @@ const BackendCfg& Scheduler::PickMe(
             if (!selected) {
                 selected = &backends[i];
                 lastIndex = i;
+                minWeightedRatio = WeightedRatio;
             } else if (minWeightedRatio < WeightedRatio) {
                 minWeightedRatio = WeightedRatio;
                 selected = &backends[i];
@@ -67,7 +68,11 @@ const BackendCfg& Scheduler::PickMe(
         unsigned long byteAddr;
         size_t hash_v;
         if (addr->sa_family == AF_INET) {
+        #if defined (_WIN32)
             byteAddr = ntohl(((struct sockaddr_in*)addr)->sin_addr.S_un.S_addr);
+        #else
+            byteAddr = ntohl(((struct sockaddr_in*)addr)->sin_addr.s_addr);
+        #endif
             hash_v = std::hash<uint32_t>{}(byteAddr);
         } else {
             hash_v = hash_ipv6(((struct sockaddr_in6*)addr)->sin6_addr);
