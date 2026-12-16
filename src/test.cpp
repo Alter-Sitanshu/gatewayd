@@ -2,7 +2,6 @@
 #include "net/server.hpp"
 #include <stdexcept>
 #include <string>
-#include <winsock2.h>
 
 #ifdef _WIN32
 void init() {
@@ -43,8 +42,10 @@ int main(int argc, char **argv) {
         SOMAXCONN,
         host,
         port,
+        false,
         cfg
     );
+    
     #ifdef _WIN32
     DWORD tmo_ms = 5000; // Winsock expects milliseconds in a DWORD
     serv.setoption(SOL_SOCKET, SO_SNDTIMEO, &tmo_ms, sizeof(tmo_ms));
