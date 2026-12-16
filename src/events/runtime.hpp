@@ -1,6 +1,9 @@
 #pragma once
 
 #include <exception>
+#include <thread>
+#include <mutex>
+#include <queue>
 #define NOMINMAX 1
 
 #include "filters.hpp"
@@ -12,7 +15,6 @@
 #include "../net/client.hpp"
 
 #include <algorithm>
-#include <cerrno>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -29,11 +31,19 @@ namespace RUNTIME {
         bool wildcard = false;
         std::set<std::string> addrs;
     };
+
+    // the socket, the addr and the port i bind to when i created a listener
+    struct ListenerInfo {
+        SOCKET fd;
+        std::string address;
+        uint16_t port;
+    };
 }
 
 #define PAGE (1 << 12)
 #define MAX_HEADS 20
 #define QUEUELEN SOMAXCONN
+#define CONNCUSHION 400
 
 
 inline std::string find_header(const phr_header* headers, size_t count, const std::string& name) {
@@ -78,23 +88,20 @@ class Runtime {
         static constexpr size_t MAX_QUEUED_BYTES = 1<<16;
         static constexpr size_t READ_CHUNK_BYTES = 1<<13;
 
-        // the socket, the addr and the port i bind to when i created a listener
-        struct ListenerInfo {
-            SOCKET fd;
-            std::string address;
-            uint16_t port;
-        };
-
         struct Connection {
             SOCKET client = INVALID_SOCKET;
+            uint32_t clientMask{};
             struct sockaddr_storage clientAddr;
             SOCKET upstream = INVALID_SOCKET;
+            uint32_t upstreamMask{};
             std::unique_ptr<BackendCfg> backend;
             std::string listen_address;
             uint16_t listen_port = 0;
             std::string request_buffer;
             std::string to_upstream;
             std::string to_client;
+            size_t to_upstream_offset = 0;
+            size_t to_client_offset = 0;
             size_t last_parse_length = 0;
             bool route_selected = false;
             bool client_eof = false;
@@ -104,11 +111,18 @@ class Runtime {
             bool connected = false;
         };
 
+        struct Worker {
+            int eventfd;
+            std::thread t;
+            std::queue<size_t> pendingq;
+            std::mutex qmux;
+        };
+
         const Config& config;
         std::map<uint16_t, RUNTIME::BindInfo> binds;
-        std::map<std::string, size_t> next_backend;
+        std::vector<RUNTIME::ListenerInfo> listeners;
+        std::mutex lmux;
 
-        
         static void closeConnection(Connection& connection) {
             closeSocket(connection.client);
             closeSocket(connection.upstream);
@@ -168,7 +182,8 @@ class Runtime {
             try {
                 Client upstream(
                     backend.host,
-                    p2s(backend.port)
+                    p2s(backend.port),
+                    false
                 );
                 connection.upstream = upstream.get_sock();
                 connection.connected = true;
@@ -195,7 +210,7 @@ class Runtime {
         bool selectRoute(Connection& connection) {
 
             const char *method = nullptr, *target = nullptr;
-            size_t requestBufLen = 0, methodLength = 0, targetLength = 0;
+            size_t methodLength = 0, targetLength = 0;
             int minorVersion = 0;
 
             phr_header headers[MAX_HEADS]{};
@@ -288,15 +303,22 @@ class Runtime {
             return false;
         }
 
-        static bool sendPending(SOCKET fd, std::string& pending) {
-            if (pending.empty()) {
+        static inline size_t pendingBytes(const std::string& pending, size_t offset) {
+            return pending.size() - offset;
+        }
+
+        static bool sendPending(SOCKET fd, std::string& pending, size_t& offset) {
+            const size_t remaining = pendingBytes(pending, offset);
+            if (remaining == 0) {
+                pending.clear();
+                offset = 0;
                 return true;
             }
 
             const int sent = send(
                 fd,
-                pending.data(),
-                static_cast<int>(pending.size()),
+                pending.data() + offset,
+                static_cast<int>(remaining),
                 0
             );
             if (sent == SOCKET_ERROR) {
@@ -308,15 +330,21 @@ class Runtime {
                 return false;
             }
 
-            // delete from the buffer whatever was sent ! we don't need that shit
-            pending.erase(0, static_cast<size_t>(sent));
+            offset += static_cast<size_t>(sent);
+            if (offset == pending.size()) {
+                pending.clear();
+                offset = 0;
+            } else if (offset >= pending.size() / 2) {
+                pending.erase(0, offset);
+                offset = 0;
+            }
             return true;
         }
 
         static bool receivePending(SOCKET fd, std::string& pending, size_t capacity, bool& eof) {
             char buffer[READ_CHUNK_BYTES];
             const size_t amount = (std::min)(sizeof(buffer), capacity);
-            if (amount == 0) {
+            if (amount == 0) [[unlikely]] {
                 return true;
             }
 
@@ -325,7 +353,7 @@ class Runtime {
                 eof = true;
                 return true;
             }
-            if (received == SOCKET_ERROR) {
+            if (received == SOCKET_ERROR) [[unlikely]] {
                 return isWouldBlock(WSAGetLastError());
             }
 
@@ -336,7 +364,7 @@ class Runtime {
         // Depending on the type of event from client and upstream the flow of data is decided
         // whether to read from peer or to push to upstream, or read from upstream and push to peer
         // we donot flush everytime we receive from either side, we wait till we fill the to_client / to_upstream buffers 
-        bool processConnection(Connection& connection, short clientEvents, short upstreamEvents) {
+        bool processConnection(Connection& connection, uint32_t clientEvents, uint32_t upstreamEvents) {
 
             // if any of the sockets has been closed/ is invalid(stale) just return false 
             // closing the connection will result in error now
@@ -371,7 +399,10 @@ class Runtime {
                 // in first case we read into to_upstream buffer
                 // in the second case we read into request_buffer
                 const size_t capacity = connection.route_selected
-                    ? MAX_QUEUED_BYTES - (std::min)(MAX_QUEUED_BYTES, connection.to_upstream.size())
+                    ? MAX_QUEUED_BYTES - (std::min)(
+                        MAX_QUEUED_BYTES,
+                        pendingBytes(connection.to_upstream, connection.to_upstream_offset)
+                    )
                     : MAX_HEADER_BYTES - (std::min)(MAX_HEADER_BYTES, connection.request_buffer.size());
                 
                 // select the buffer for the reading into
@@ -390,7 +421,10 @@ class Runtime {
                     }
                 } else if (!connection.route_selected && connection.client_eof) {
                     // we did not receive needed header bytes but the client sent FIN so we cannot proceed
-                    LogString("client closed before sending complete request headers", LogL::ERR);
+                    LogStringf(
+                        "client closed before sending complete request headers: buflen: %lu", 
+                        LogL::ERR, connection.request_buffer.size()
+                    );
                     return false;
                 }
             }
@@ -400,7 +434,10 @@ class Runtime {
                 !connection.upstream_eof &&
                 (upstreamEvents & (POLLIN | POLLHUP)) != 0) {
                 const size_t capacity = MAX_QUEUED_BYTES -
-                    (std::min)(MAX_QUEUED_BYTES, connection.to_client.size());
+                    (std::min)(
+                        MAX_QUEUED_BYTES,
+                        pendingBytes(connection.to_client, connection.to_client_offset)
+                    );
                 if (!receivePending(
                         connection.upstream,
                         connection.to_client,
@@ -414,15 +451,25 @@ class Runtime {
 
             // flushing the pending queued up buffer to_upstream so we check for POLLOUT
             if (connection.connected && connection.upstream != INVALID_SOCKET &&
-                !connection.to_upstream.empty() && (upstreamEvents & POLLOUT)) {
-                if (!sendPending(connection.upstream, connection.to_upstream)) {
+                pendingBytes(connection.to_upstream, connection.to_upstream_offset) > 0 &&
+                (upstreamEvents & POLLOUT)) {
+                if (!sendPending(
+                        connection.upstream,
+                        connection.to_upstream,
+                        connection.to_upstream_offset
+                    )) {
                     return false;
                 }
             }
 
             // if the to_client buffer is not empty, check if the peer is writable yet
-            if (!connection.to_client.empty() && (clientEvents & POLLOUT)) {
-                if (!sendPending(connection.client, connection.to_client)) {
+            if (pendingBytes(connection.to_client, connection.to_client_offset) > 0 &&
+                (clientEvents & POLLOUT)) {
+                if (!sendPending(
+                        connection.client,
+                        connection.to_client,
+                        connection.to_client_offset
+                    )) {
                     return false;
                 }
             }
@@ -431,7 +478,8 @@ class Runtime {
             // we ourselves shutdown the upstream write by sending SD_SEND / SHUT_WR
             // this is relaying of the FIN signals to the upstream  
             if (connection.client_eof && connection.connected &&
-                connection.upstream != INVALID_SOCKET && connection.to_upstream.empty() &&
+                connection.upstream != INVALID_SOCKET &&
+                pendingBytes(connection.to_upstream, connection.to_upstream_offset) == 0 &&
                 !connection.upstream_write_shutdown
             ) {
                 shutdownWrite(connection.upstream);
@@ -441,7 +489,8 @@ class Runtime {
             // if upstream has sent FIN and there is nothing to flush to the peer
             // we ourselves shutdown the peer write by sending SD_SEND / SHUT_WR
             // this is relaying the FIN signals down the connection chain
-            if (connection.upstream_eof && connection.to_client.empty() &&
+            if (connection.upstream_eof &&
+                pendingBytes(connection.to_client, connection.to_client_offset) == 0 &&
                 !connection.client_write_shutdown) {
                 shutdownWrite(connection.client);
                 connection.client_write_shutdown = true;
@@ -449,17 +498,21 @@ class Runtime {
 
             // send the signal to NOT keep the connection open ! This is DONE !!
             return !(connection.client_eof && connection.upstream_eof &&
-                     connection.to_upstream.empty() && connection.to_client.empty());
+                     pendingBytes(connection.to_upstream, connection.to_upstream_offset) == 0 &&
+                     pendingBytes(connection.to_client, connection.to_client_offset) == 0);
         }
 
         // Accepts all the pending clients queueing up in the listening socket
         // Pushes the new connection onto the vector
         void acceptClients(
-            const ListenerInfo& listener,
+            const unsigned long& listener_i,
             std::vector<Connection>& connections
         ) {
             // there maybe more than one connection request waiting in queue
             // we loop through them till we do not encounter an error / we read all the queued up sockets
+            
+            const RUNTIME::ListenerInfo& listener = this->listeners[listener_i];
+
             while (true) {
                 struct sockaddr_storage clientAddress{};
                 socklen_t clientAddressLength = sizeof(clientAddress);
@@ -492,8 +545,7 @@ class Runtime {
         // construct the servers vector which contain the actual listening server object pointers
         // and the listeners which contain the meta data about those servers 
         void buildListeners(
-            std::vector<std::unique_ptr<Server>>& servers,
-            std::vector<ListenerInfo>& listeners
+            std::vector<std::unique_ptr<Server>>& servers
         ) {
             NET::SCK_CFG socketConfig{};
             socketConfig.setProto(AF_INET);
@@ -501,20 +553,20 @@ class Runtime {
             for (const auto& bind : binds) {
                 if (bind.second.wildcard) {
                     std::unique_ptr<Server> server(new Server{
-                        QUEUELEN, WILDCARD, p2s(bind.first), socketConfig
+                        QUEUELEN, WILDCARD, p2s(bind.first), false, socketConfig
                     });
                     server->Listen();
-                    listeners.push_back({server->get_sock(), WILDCARD, bind.first});
+                    this->listeners.push_back({server->get_sock(), WILDCARD, bind.first});
                     servers.push_back(std::move(server));
                     continue;
                 }
 
                 for (const std::string& address : bind.second.addrs) {
                     std::unique_ptr<Server> server(new Server{
-                        QUEUELEN, address, p2s(bind.first), socketConfig
+                        QUEUELEN, address, p2s(bind.first), false, socketConfig
                     });
                     server->Listen();
-                    listeners.push_back({server->get_sock(), address, bind.first});
+                    this->listeners.push_back({server->get_sock(), address, bind.first});
                     servers.push_back(std::move(server));
                 }
             }
@@ -535,141 +587,7 @@ class Runtime {
         }
 
         // MAIN EVENT LOOP HANDLER
-        void StartEventLoop() {
-            std::vector<std::unique_ptr<Server>> servers;
-            std::vector<ListenerInfo> listeners;
-            std::vector<Connection> connections;
-            
-            // build the listeners both pointers and meta data
-            buildListeners(servers, listeners);
-
-            LogString("Event loop started...", LogL::INFO);
-
-            while (true) {
-
-                std::vector<pollfd> pollFds;
-                pollFds.reserve(listeners.size() + connections.size() * 2);
-
-                // the actual gateway listening port and addr binded to the socket fd
-                for (const ListenerInfo& listener : listeners) {
-                    pollFds.push_back({listener.fd, POLLIN, 0});
-                }
-
-                // registering the connections with appropriate flags (event registration may change)
-                // considering the data pressure from either sides we just update our polling flags 
-                for (const Connection& connection : connections) {
-                    short clientEvents = 0;
-
-                    // if client socket is alive, and if route is selected check if upstream buffer has something
-                    // or if client socket is alive and no route is selected just check the client buffer, whether
-                    // we can accept more data from the client, we poll for input (POLLIN)
-                    if (!connection.client_eof &&
-                        (connection.route_selected
-                            ? connection.to_upstream.size() < MAX_QUEUED_BYTES
-                            : connection.request_buffer.size() < MAX_HEADER_BYTES)) {
-                        clientEvents |= POLLIN;
-                    }
-
-                    // if there is something queued up in the buffer to send to the client
-                    // add this flag to listen for when the client socket is writeable
-                    if (!connection.to_client.empty()) {
-                        clientEvents |= POLLOUT;
-                    }
-                    pollFds.push_back({connection.client, clientEvents, 0});
-
-                    // If there is a valid upstream connection
-                    if (connection.upstream != INVALID_SOCKET && connection.connected) {
-                        short upstreamEvents = 0;
-                        // if there is something to flush to the upstream check for pollout
-                        if (!connection.to_upstream.empty()) {
-                            upstreamEvents |= POLLOUT;
-                        }
-                        // if upstream socket is active, and buffer queued to send to client is still not full
-                        // we poll for inputs from our upstream
-                        if (!connection.upstream_eof && connection.to_client.size() < MAX_QUEUED_BYTES) {
-                            upstreamEvents |= POLLIN;
-                        }
-                        pollFds.push_back({connection.upstream, upstreamEvents, 0});
-                    }
-                }
-
-
-                #ifdef _WIN32
-                const int ready = WSAPoll(
-                    pollFds.data(),
-                    static_cast<ULONG>(pollFds.size()),
-                    -1
-                );
-                #else
-                const int ready = poll(
-                    pollFds.data(),
-                    static_cast<nfds_t>(pollFds.size()),
-                    -1
-                );
-                #endif
-
-                // handle the error
-                if (ready == SOCKET_ERROR) {
-                    const int error = WSAGetLastError();
-                    #if defined (_WIN32)
-                        if (error == WSAEINTR || error == EINTR) {
-                            continue;
-                        }
-                    #else
-                        if (error == EINTR) {
-                            continue;
-                        }
-                    #endif
-                    LogStringf("poll failed: %d", LogL::ERR, error);
-                    break;
-                }
-
-                std::map<SOCKET, short> events;
-                for (const pollfd& pfd : pollFds) {
-                    if (pfd.revents != 0) {
-                        events[pfd.fd] = pfd.revents;
-                    }
-                }
-
-                // handle the interrupts from either the peer or the upstream of a connection
-                for (size_t i{}; i < connections.size(); ++i) {
-                    Connection& connection = connections[i];
-                    // Now that i think, this is some what not IDEAL as this mutates the map
-                    // But the default value is 0, so it is fine ? - 11 Dec 2026
-                    // Yes, only if both the connection's sockets have no revent
-                    // the call stack is being wasted, but other than that we always need to call it - 12 Dec 2026 
-                    const short clientEvents = events[connection.client];
-                    const short upstreamEvents = connection.upstream == INVALID_SOCKET
-                        ? 0                             /* There is no upstream of this connection */
-                        : events[connection.upstream];  /* Valid upstream socket of the connected peer */
-                    if ((clientEvents & POLLERR) || (upstreamEvents & POLLERR)) {
-                        // the connection is dropped from either side so we drop it too !
-                        closeConnection(connection);
-                        connections.erase(connections.begin() + i);
-                        continue;
-                    }
-
-                    if (!processConnection(connection, clientEvents, upstreamEvents)) {
-                        // could not procces the connection so just close and remove it from connections
-                        closeConnection(connection);
-                        connections.erase(connections.begin() + i);
-                        continue;
-                    }
-                }
-
-                // accept the clients queueing in the listening sockets
-                for (const ListenerInfo& listener : listeners) {
-                    const auto event = events.find(listener.fd);
-                    if (event != events.end() && (event->second & POLLIN)) {
-                        acceptClients(listener, connections);
-                    }
-                }
-            }
-
-            // cleanup all the connections before shutdown
-            for (Connection& connection : connections) {
-                closeConnection(connection);
-            }
-            LogString("Event loop closed", LogL::INFO);
-        }
+        void StartEventLoop(unsigned int num_workers = 1);
+        static void threadEntry(void* const cls, Worker* const wrkr);
+        void threadWorker(Worker* const wrkr);
 };
