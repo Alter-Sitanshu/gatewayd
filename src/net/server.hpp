@@ -2,9 +2,11 @@
 
 #include "sock.hpp"
 #include "../core/logging.hpp"
+#include "../http/picohttpparser.h"
 
 #include <string>
-#include <winsock2.h>
+
+#define MAX_HEADERS 20
 
 
 class Server : public NET::Sock {
@@ -24,6 +26,38 @@ class Server : public NET::Sock {
         }
 
         void handle_client(SOCKET client) {
+            phr_header headers[MAX_HEADERS]{};
+            size_t headersLen = MAX_HEADERS;
+            size_t requestBufLen = 0, methodLength = 0, targetLength = 0;
+            int minorVersion = 0;
+            const char* method;
+            const char* path;
+            
+            int rstatus = -2;
+            std::string req{};
+            char readbuf[4096];
+            while (true) {
+                int n = recv(client, readbuf, sizeof(readbuf), 0);
+                if (n <= 0) break;
+
+                req.append(readbuf, n);
+                rstatus = phr_parse_request(
+                    req.c_str(), 
+                    req.size(), 
+                    &method, 
+                    &methodLength, 
+                    &path,
+                    &targetLength, 
+                    &minorVersion,
+                    headers, 
+                    &headersLen,
+                    requestBufLen
+                );
+                if (rstatus > 0) [[likely]] break;
+                if (rstatus == -1) [[unlikely]] break;
+                requestBufLen = req.size();
+            }
+
             static const std::string response =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/plain\r\n"
@@ -31,21 +65,6 @@ class Server : public NET::Sock {
                 "Connection: close\r\n"
                 "\r\n"
                 "Hello World!";
-
-            // 1. Read the HTTP request so no unread bytes remain in the recv buffer
-            char buf[4096];
-            std::string req;
-            while (req.find("\r\n\r\n") == std::string::npos) {
-                int n = recv(client, buf, sizeof(buf), 0);
-                if (n <= 0) {
-                    closesocket(client);
-                    return;
-                }
-                req.append(buf, static_cast<size_t>(n));
-                if (req.size() > 65536) {
-                    break;
-                }
-            }
 
             // 2. Send the HTTP response
             size_t offset = 0;
@@ -56,7 +75,7 @@ class Server : public NET::Sock {
                     static_cast<int>(response.size() - offset),
                     0
                 );
-                if (n == SOCKET_ERROR || n == 0) {
+                if (n == SOCKET_ERROR || n == 0) [[unlikely]] {
                     closesocket(client);
                     return;
                 }
@@ -70,9 +89,6 @@ class Server : public NET::Sock {
             shutdown(client, SHUT_WR);
         #endif
 
-            // 4. Drain until the gateway closes its side (prevents TCP RST)
-            while (recv(client, buf, sizeof(buf), 0) > 0) {}
-
             // 5. Safe to close without resetting the connection or leaking handles
             closesocket(client);
         }
@@ -81,20 +97,25 @@ class Server : public NET::Sock {
         bool isListening() {return this->listening;}
         void setService(int _serv) {this->cfg.setService(_serv);}
         void setProto(int _proto) {this->cfg.setProto(_proto);}
-        void setInterface(u_long _intrfc) {this->cfg.setInterface(_intrfc);}
+
+        // remove copying as this will own the file descriptor
+        Server(const Server&) = delete;
+        Server& operator=(const Server&) = delete;
 
         // default constructor of the server (local http stream server at port 8000)
         Server(
             unsigned int _backlog,
             const std::string& addr = "localhost", 
             const std::string& port = "8000",
+            bool blocking = true,
             const NET::SCK_CFG& cfg = NET::SCK_CFG{}
         ) : NET::Sock(
                 addr, 
                 cfg.service, 
                 cfg.protocol, 
-                port, 
-                cfg.intrface
+                port,
+                true,
+                blocking
             ),
             backlog(_backlog),
             str_addr(addr + ':' + port),
@@ -102,17 +123,13 @@ class Server : public NET::Sock {
             cfg(std::move(cfg))
         {}
 
-        void Listen(bool nonblocking = true) {
+        void Listen() {
             if (this->listening) {
                 return;
             }
             if (listen(this->get_sock(), this->backlog) == SOCKET_ERROR) {
                 LogStringf("Listening: %s", LogL::CRITICAL, WSAGetLastError());
                 exit(1);
-            }
-
-            if (nonblocking) {
-                set_nbio(this->get_sock());
             }
             
             this->listening = true;
@@ -125,27 +142,23 @@ class Server : public NET::Sock {
         }
 
         void ListenAndServe() {
-            this->Listen(false);
+            this->Listen();
             // Accept
             struct sockaddr_storage clientinfo{};
             socklen_t size = sizeof(struct sockaddr_storage);
             
-            char ipstr[INET6_ADDRSTRLEN]; 
             SOCKET client;
            
             while (true) {
-
-                SOCKET client = accept(
+                client = accept(
                     this->get_sock(),
                     reinterpret_cast<struct sockaddr*>(&clientinfo),
                     &size
                 );
 
-                if (client == INVALID_SOCKET) {
-                    continue;
-                }
+                if (client == INVALID_SOCKET) [[unlikely]] continue;
 
-               handle_client(client);
+                handle_client(client);
             }
         }
 };

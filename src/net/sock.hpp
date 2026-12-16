@@ -20,6 +20,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 
 #define SOCKET int
 #define GetAddrInfo getaddrinfo
@@ -86,20 +87,17 @@ namespace NET {
     struct SCK_CFG {
         int service;
         int protocol;
-        u_long intrface;
 
-        SCK_CFG (int srv = SOCK_STREAM, int proto = AF_UNSPEC, u_long intrfc = INADDR_ANY)
-        : service(srv), protocol(proto), intrface(intrfc) {};
+        SCK_CFG (int srv = SOCK_STREAM, int proto = AF_UNSPEC)
+        : service(srv), protocol(proto) {};
 
         SCK_CFG(const SCK_CFG& other) {
             this->service = other.service;
             this->protocol = other.protocol;
-            this->intrface = other.intrface;
         }
 
         void setService(int _serv) {this->service = _serv;}
         void setProto(int _proto) {this->protocol = _proto;}
-        void setInterface(u_long _intrfc) {this->intrface = _intrfc;}
 
     };
 
@@ -121,8 +119,8 @@ namespace NET {
                 int service,
                 int protocol,
                 const std::string& port = "80",
-                u_long intrface = INADDR_ANY,
-                bool serve = true
+                bool serve = true,
+                bool block = true
             ) {
                 
                 struct addrinfo hints, *servinfo;
@@ -131,6 +129,7 @@ namespace NET {
                 hints.ai_family = protocol;
                 hints.ai_flags = AI_PASSIVE;
                 hints.ai_socktype = service;
+                hints.ai_protocol = IPPROTO_TCP;
 
                 int yes = 1;
                 if (GetAddrInfo(domain.c_str(), port.c_str(), &hints, &servinfo) != 0) {
@@ -151,6 +150,12 @@ namespace NET {
 
                     if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (char *) &yes, sizeof(yes)) == -1) {
                         perror("setsockopt | REUSEADDR");
+                        closesocket(sock);
+                        continue;
+                    }
+
+                    if (setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (char *) &yes, sizeof(yes)) == -1) [[unlikely]] {
+                        perror("setsockopt | TCP_NODELAY");
                         closesocket(sock);
                         continue;
                     }
@@ -183,16 +188,22 @@ namespace NET {
                 std::memcpy(&this->addr, serv->ai_addr, serv->ai_addrlen);
                 
                 FreeAddrInfo(servinfo);
+
+                if (!block) set_nbio(this->sockfd);
             }
 
             ~Sock() {}
+            Sock(const Sock&) = delete;
+            Sock& operator=(const Sock&) = delete;
+
+
             // getter functions
             // typecast to the desired/expected address conection type
             struct sockaddr_storage* get_address() {return &this->addr;}
             SOCKET get_sock() {return this->sockfd;}
             void setoption(int lvl, int opt, void* const val, socklen_t optlen) {
             #ifdef _WIN32
-                if (setsockopt(this->sockfd, lvl, opt, reinterpret_cast<char *>(val), optlen) == -1) {
+                if (setsockopt(this->sockfd, lvl, opt, reinterpret_cast<char *>(val), optlen) == -1) [[unlikely]] {
                     perror("setsockopt | SNDTIMEO");
                 }
             #elif defined(__linux__)
