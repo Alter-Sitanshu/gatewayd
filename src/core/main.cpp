@@ -36,7 +36,7 @@ int main() {
     ConfigBuild(cfg, "C:/Users/sitanshu/Desktop/codes/gatewayd/src/config/nginx.config");    
 
     Runtime runtime{cfg};
-    runtime.StartEventLoop();
+    runtime.StartEventLoop(cfg.workers);
 
     return EXIT_SUCCESS;
 }
