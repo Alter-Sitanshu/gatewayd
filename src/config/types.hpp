@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <chrono>
 #include <iostream>
@@ -66,14 +67,39 @@ struct BackendCfg : BaseCfg {
     std::chrono::seconds fail_timeout{10};
 
     // consumed by the scheduler in runtime
-    mutable int currWeight{};       // wasted if round robin is not selected . Not much i think
-    mutable uint64_t activeConns{}; // used by all schedulers
-
+    mutable std::atomic_int currWeight{0};            // wasted if round robin is not selected . Not much i think
+    mutable std::atomic_uint64_t activeConns{0};      // used by all schedulers
+    
     BackendCfg (const std::string& _host = "0.0.0.0", uint16_t _port = 80) 
     : host(std::move(_host)), port(_port) {}; 
 
     BackendCfg (const std::string& _host, uint16_t _port, uint32_t w, uint32_t max_F)
     : host(std::move(_host)), port(_port), weight(w), max_fails(max_F) {};
+
+    BackendCfg(const BackendCfg&) = delete;
+    BackendCfg& operator=(const BackendCfg&) = delete;
+
+    BackendCfg(BackendCfg&& other) noexcept
+    : host(std::move(other.host)),
+      port(other.port),
+      weight(other.weight),
+      max_fails(other.max_fails),
+      fail_timeout(other.fail_timeout),
+      currWeight(other.currWeight.load(std::memory_order_relaxed)),
+      activeConns(other.activeConns.load(std::memory_order_relaxed)) {}
+
+    BackendCfg& operator=(BackendCfg&& other) noexcept {
+        if (this != &other) {
+            host = std::move(other.host);
+            port = other.port;
+            weight = other.weight;
+            max_fails = other.max_fails;
+            fail_timeout = other.fail_timeout;
+            currWeight.store(other.currWeight.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            activeConns.store(other.activeConns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
+        return *this;
+    }
 
     void setFailTimeout(const std::chrono::seconds& sec) {
         this->fail_timeout = sec;
@@ -117,6 +143,10 @@ struct UpstreamCfg : BaseCfg {
     std::vector<BackendCfg> backends;
 
     UpstreamCfg (const std::string& _name, Balance _algo = Balance::RoundRobin) : name(_name), algo(_algo) {};
+    UpstreamCfg(const UpstreamCfg&) = delete;
+    UpstreamCfg& operator=(const UpstreamCfg&) = delete;
+    UpstreamCfg(UpstreamCfg&&) noexcept = default;
+    UpstreamCfg& operator=(UpstreamCfg&&) noexcept = default;
 
 };
 

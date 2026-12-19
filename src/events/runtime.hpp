@@ -1,9 +1,13 @@
 #pragma once
 
+#include <atomic>
 #include <exception>
+#include <sys/poll.h>
 #include <thread>
 #include <mutex>
 #include <queue>
+#include <list>
+#include <unordered_map>
 #define NOMINMAX 1
 
 #include "filters.hpp"
@@ -45,6 +49,10 @@ namespace RUNTIME {
 #define QUEUELEN SOMAXCONN
 #define CONNCUSHION 400
 
+bool append_epoll(int efd, int fd, uint32_t evnts);
+bool kill_epoll(int efd, int fd);
+bool chmod_epoll(int efd, int fd, uint32_t evnts);
+
 
 inline std::string find_header(const phr_header* headers, size_t count, const std::string& name) {
     for (size_t i = 0; i < count; ++i) {
@@ -81,6 +89,18 @@ static void shutdownWrite(SOCKET fd) {
 }
 
 
+#define MAXPOOLSIZE 4096
+enum class ConnState { HEALTHY, BUSY, DEAD, CONNECTING };
+
+struct PoolConn {
+    ConnState health = ConnState::HEALTHY;
+    SOCKET sock;
+
+    PoolConn(ConnState st, SOCKET sck) : health(st), sock(sck) {};
+
+};
+
+
 class Runtime {
 
     private:
@@ -94,7 +114,8 @@ class Runtime {
             struct sockaddr_storage clientAddr;
             SOCKET upstream = INVALID_SOCKET;
             uint32_t upstreamMask{};
-            std::unique_ptr<BackendCfg> backend;
+            const BackendCfg* backend = nullptr;
+            PoolConn* conn = nullptr;
             std::string listen_address;
             uint16_t listen_port = 0;
             std::string request_buffer;
@@ -114,6 +135,7 @@ class Runtime {
         struct Worker {
             int eventfd;
             std::thread t;
+            std::atomic_bool alive{true};
             std::queue<size_t> pendingq;
             std::mutex qmux;
         };
@@ -123,13 +145,26 @@ class Runtime {
         std::vector<RUNTIME::ListenerInfo> listeners;
         std::mutex lmux;
 
-        static void closeConnection(Connection& connection) {
+
+        static void closeConnection(Connection& connection, bool healthySrv, bool fromPool = false) {
             closeSocket(connection.client);
-            closeSocket(connection.upstream);
-            connection.connected = false;
-            if (connection.backend) {
-                connection.backend->activeConns--;
-                connection.backend.reset();
+            if (connection.upstream != INVALID_SOCKET) {
+                if (!fromPool) [[unlikely]] closeSocket(connection.upstream);
+                else [[likely]] {
+                    // return the connection to the pool
+                    if (connection.conn) {
+                        connection.conn->health = healthySrv ? ConnState::HEALTHY : ConnState::DEAD;
+                        if (!healthySrv) {
+                            closeSocket(connection.conn->sock);
+                            connection.conn->sock = INVALID_SOCKET;
+                        }
+                    }
+                    connection.conn = nullptr;
+                }
+                connection.connected = false;
+                if (connection.backend) connection.backend->activeConns.fetch_sub(1, std::memory_order_relaxed);
+                connection.upstream = INVALID_SOCKET;
+                connection.backend = nullptr;
             }
         }
 
@@ -178,17 +213,79 @@ class Runtime {
         }
 
         // Make the upstream Client and register to connection.upstream socket 
-        bool beginUpstreamConnect(Connection& connection, const BackendCfg& backend) {
+        bool beginUpstreamConnect(
+            Connection& connection, 
+            const BackendCfg& backend,
+            std::unordered_map<std::string, std::list<PoolConn>>* const pools = nullptr,
+            bool trackBackend = true
+        ) {
             try {
-                Client upstream(
-                    backend.host,
-                    p2s(backend.port),
-                    false
-                );
-                connection.upstream = upstream.get_sock();
+                if (pools) [[likely]] {
+                    // if there is a connection pool maintained
+                    // check for any available healthy connection
+                    std::string key {backend.host + p2s(backend.port)};
+                        if (pools->find(key) == pools->end()) [[unlikely]] {
+                            std::list<PoolConn> pool;
+                        pools->insert({
+                            key,
+                                std::move(pool)
+                        });
+                    }
+
+                    auto& pool = pools->at(key);
+                    PoolConn* heir_conn{};
+                    PoolConn* dead = nullptr;
+                    for (auto& conn : pool) {
+                        if (conn.health == ConnState::HEALTHY) {
+                            heir_conn = &conn;
+                            break;
+                        } else if (!dead && conn.health == ConnState::DEAD) {
+                            dead = &conn;
+                        }
+                    }
+                    if (!heir_conn && pool.size() < MAXPOOLSIZE) [[unlikely]] {
+                        Client upstream(
+                            backend.host,
+                            p2s(backend.port),
+                            false
+                        );
+                        // add the heir connection to the vector
+                        pool.emplace_back(ConnState::BUSY, upstream.get_sock());
+                        heir_conn = &pool.back();
+                    } else if (!heir_conn) {
+                        if (!dead) return false;
+                        // reclaim a connection
+                        Client upstream(
+                            backend.host,
+                            p2s(backend.port),
+                            false
+                        );
+                        // add the heir connection to the vector
+                        closeSocket(dead->sock);
+                        dead->health = ConnState::BUSY;
+                        dead->sock = upstream.get_sock();
+                        heir_conn = dead;
+                    }
+
+                    heir_conn->health = ConnState::BUSY;
+                    connection.upstream = heir_conn->sock;
+                    connection.conn = heir_conn;
+                } else [[unlikely]] {
+                    Client upstream(
+                        backend.host,
+                        p2s(backend.port),
+                        false
+                    );
+
+                    connection.upstream = upstream.get_sock();
+                }
+                
+                if (trackBackend) {
+                    backend.activeConns.fetch_add(1, std::memory_order_relaxed);
+                    connection.backend = &backend;
+                }
                 connection.connected = true;
-                backend.activeConns++;
-                connection.backend = std::make_unique<BackendCfg>(backend);
+
                 return true;
 
             } catch(const std::exception& e) {
@@ -207,7 +304,10 @@ class Runtime {
         // try resolving the VServer among the configurations
         // select the matching location context block based on the prefix received in the request bytes
         // select the backend configuration from the matched location (standalone) or resolve from upstream name
-        bool selectRoute(Connection& connection) {
+        bool selectRoute(
+            Connection& connection, 
+            std::unordered_map<std::string, std::list<PoolConn>>* const pools = nullptr
+        ) {
 
             const char *method = nullptr, *target = nullptr;
             size_t methodLength = 0, targetLength = 0;
@@ -296,7 +396,12 @@ class Runtime {
             // after this, the to_upstream buffer will be used to receive the peer's input bytes
             connection.route_selected = true;
             for (const BackendCfg* candidate : candidates) {
-                if (beginUpstreamConnect(connection, *candidate)) {
+                if (beginUpstreamConnect(
+                        connection,
+                        *candidate,
+                        pools,
+                        !selectedLocation->standalone
+                    )) {
                     return true;
                 }
             }
@@ -341,30 +446,37 @@ class Runtime {
             return true;
         }
 
-        static bool receivePending(SOCKET fd, std::string& pending, size_t capacity, bool& eof) {
+        static int receivePending(SOCKET fd, std::string& pending, size_t capacity, bool& eof) {
             char buffer[READ_CHUNK_BYTES];
             const size_t amount = (std::min)(sizeof(buffer), capacity);
             if (amount == 0) [[unlikely]] {
-                return true;
+                return 0;
             }
 
             const int received = recv(fd, buffer, static_cast<int>(amount), 0);
             if (received == 0) {
                 eof = true;
-                return true;
+                return 0;
             }
             if (received == SOCKET_ERROR) [[unlikely]] {
-                return isWouldBlock(WSAGetLastError());
+                return isWouldBlock(WSAGetLastError()) ? 0 : -1;
             }
 
             pending.append(buffer, static_cast<size_t>(received));
-            return true;
+            return received;
         }
 
         // Depending on the type of event from client and upstream the flow of data is decided
         // whether to read from peer or to push to upstream, or read from upstream and push to peer
         // we donot flush everytime we receive from either side, we wait till we fill the to_client / to_upstream buffers 
-        bool processConnection(Connection& connection, uint32_t clientEvents, uint32_t upstreamEvents) {
+        bool processConnection(
+            Connection& connection, 
+            uint32_t clientEvents,
+            uint32_t upstreamEvents,
+            /* please specify the pool pointer if you are maintaining a connection pool
+               so that we can check first with that when beginning a upstream connection */
+            std::unordered_map<std::string, std::list<PoolConn>>* const pools = nullptr
+        ) {
 
             // if any of the sockets has been closed/ is invalid(stale) just return false 
             // closing the connection will result in error now
@@ -385,7 +497,6 @@ class Runtime {
                         &errorLength
                     ) == SOCKET_ERROR || socketError != 0) {
                     LogStringf("upstream connect failed: %d", LogL::ERR, socketError);
-                    connection.connected = false;
                     return false;
                 }
             }
@@ -410,20 +521,24 @@ class Runtime {
                     ? connection.to_upstream
                     : connection.request_buffer;
                 
-                if (!receivePending(connection.client, destination, capacity, connection.client_eof)) {
+                if (receivePending(
+                    connection.client, 
+                    destination, 
+                    capacity, connection.client_eof
+                ) == -1) {
                     return false;
                 }
 
                 // if we donot have the route resolved yet, try parsing for the received data
                 if (!connection.route_selected && !connection.client_eof) {
-                    if (!selectRoute(connection)) {
+                    if (!selectRoute(connection, pools)) {
                         return false;
                     }
                 } else if (!connection.route_selected && connection.client_eof) {
                     // we did not receive needed header bytes but the client sent FIN so we cannot proceed
                     LogStringf(
-                        "client closed before sending complete request headers: buflen: %lu", 
-                        LogL::ERR, connection.request_buffer.size()
+                        "client closed before sending complete request headers: buflen: %lu, %lu, %lu", 
+                        LogL::ERR, connection.request_buffer.size(), connection.to_upstream.size(), connection.to_client.size()
                     );
                     return false;
                 }
@@ -438,12 +553,12 @@ class Runtime {
                         MAX_QUEUED_BYTES,
                         pendingBytes(connection.to_client, connection.to_client_offset)
                     );
-                if (!receivePending(
+                if (receivePending(
                         connection.upstream,
                         connection.to_client,
                         capacity,
                         connection.upstream_eof
-                    )) {
+                    ) == -1) {
                     return false;
                 }
             }
@@ -590,4 +705,5 @@ class Runtime {
         void StartEventLoop(unsigned int num_workers = 1);
         static void threadEntry(void* const cls, Worker* const wrkr);
         void threadWorker(Worker* const wrkr);
+        static void gracefulShutdown(int);
 };

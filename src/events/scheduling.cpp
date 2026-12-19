@@ -1,5 +1,6 @@
 #include "scheduling.hpp"
 #include "../core/logging.hpp"
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -22,7 +23,7 @@ const BackendCfg& Scheduler::PickMe(
     Balance algo,
     struct sockaddr_storage& client
 ) {
-    static size_t lastIndex = 0;
+    static std::atomic_size_t lastIndex = 0;
     size_t N = backends.size();
     const BackendCfg* selected = nullptr;
 
@@ -31,7 +32,11 @@ const BackendCfg& Scheduler::PickMe(
         // For better distribution of traffic against bursts
         int total_weights{};
         for (size_t i{}; i < N; ++i) {
-            backends[i].currWeight += backends[i].weight;
+            
+            backends[i].currWeight.fetch_add(
+                static_cast<int>(backends[i].weight),
+                std::memory_order_relaxed
+            );
             total_weights += backends[i].currWeight;
             if (!selected) {
                 selected = &backends[i];
@@ -50,7 +55,8 @@ const BackendCfg& Scheduler::PickMe(
         // Calculate the Active Connection to Weight ratio -> least one wins
         uint64_t minWeightedRatio = std::numeric_limits<uint64_t>::max(), WeightedRatio;
         for (size_t i{}; i < N; ++i) {
-            WeightedRatio = backends[i].activeConns / backends[i].weight;
+            uint64_t active = backends[i].activeConns.load(std::memory_order_relaxed);
+            WeightedRatio = active / backends[i].weight;
             if (!selected) {
                 selected = &backends[i];
                 lastIndex = i;
